@@ -14,6 +14,9 @@ from fontTools.ttLib.tables import otTables
 from fontTools.pens.recordingPen import DecomposingRecordingPen
 from fontTools.subset import Subsetter, Options
 
+AMIRI_TIGHT_VERSION = "1.1.0"
+AMIRI_TIGHT_REVISION = 1.100
+
 WEIGHTS = [
     ("Regular", "Regular", "Amiri Tight", "Amiri Tight Regular", "AmiriTight-Regular"),
     ("Bold", "Bold", "Amiri Tight", "Amiri Tight Bold", "AmiriTight-Bold"),
@@ -126,11 +129,91 @@ def local_extents(pts, x_center, half_width=220):
     return min(local), max(local)
 
 
+def _get_contextual_form(font, feature_tag, base_glyph):
+    """Resolve the single init/medi/fina glyph mapped from base_glyph via GSUB."""
+    if not base_glyph or "GSUB" not in font:
+        return None
+    gsub = font["GSUB"].table
+    for fr in gsub.FeatureList.FeatureRecord:
+        if fr.FeatureTag != feature_tag:
+            continue
+        for idx in fr.Feature.LookupListIndex:
+            lk = gsub.LookupList.Lookup[idx]
+            for st in lk.SubTable:
+                sub = st.ExtSubTable if lk.LookupType == 7 else st
+                ltype = sub.LookupType if lk.LookupType == 7 else lk.LookupType
+                if ltype == 1 and base_glyph in sub.mapping:
+                    return sub.mapping[base_glyph]
+                if ltype == 2 and base_glyph in sub.mapping:
+                    rep = sub.mapping[base_glyph]
+                    if len(rep) == 1:
+                        return rep[0]
+    return None
+
+
+def _find_baa_init_wide_map(font, yeh_init, yeh_medi):
+    """Find the mapping from Baa.init glyphs to their .init.Wide counterparts."""
+    gsub = font["GSUB"].table
+    hmtx = font["hmtx"]
+    best_map = {}
+    best_w = hmtx[yeh_init][0]
+    for lk in gsub.LookupList.Lookup:
+        for st in lk.SubTable:
+            sub = st.ExtSubTable if lk.LookupType == 7 else st
+            ltype = sub.LookupType if lk.LookupType == 7 else lk.LookupType
+            if ltype == 1 and yeh_init in sub.mapping and yeh_medi not in sub.mapping:
+                w = hmtx[sub.mapping[yeh_init]][0]
+                if w > best_w:
+                    best_w = w
+                    best_map = dict(sub.mapping)
+    return best_map
+
+
+def unstack_baa_baa_compression(font):
+    """
+    Fix the compressed two-tooth Baa-group ligature (e.g. ييـ in يَيْأَسِ,
+    بيـ in بيان) where an initial tooth + medial tooth SingleSubst shrinks the
+    medial tooth width (244 -> 168) and crowds the dots so OCR misreads two
+    consecutive Yaas as a single Yaa. Replaces the initial tooth with its
+    wide variant (.init.Wide, w=332) and restores the default medial/final
+    glyphs (w=244) for clear horizontal separation, while preserving the 3+
+    teeth High-tooth lookup (w=244).
+    """
+    gsub = font["GSUB"].table
+    hmtx = font["hmtx"]
+    gset = set(font.getGlyphOrder())
+    cmap = font.getBestCmap()
+    yeh_base = cmap.get(0x064A)
+    yeh_init = _get_contextual_form(font, "init", yeh_base)
+    yeh_medi = _get_contextual_form(font, "medi", yeh_base)
+    if not yeh_init or not yeh_medi:
+        return 0
+
+    wide_map = _find_baa_init_wide_map(font, yeh_init, yeh_medi)
+    orig_medi_w = hmtx[yeh_medi][0]
+    cleared = 0
+    for lk in gsub.LookupList.Lookup:
+        for st in lk.SubTable:
+            sub = st.ExtSubTable if lk.LookupType == 7 else st
+            ltype = sub.LookupType if lk.LookupType == 7 else lk.LookupType
+            if ltype == 1 and yeh_init in sub.mapping and yeh_medi in sub.mapping:
+                target_medi = sub.mapping[yeh_medi]
+                if hmtx[target_medi][0] < orig_medi_w:
+                    new_map = {}
+                    for k in list(sub.mapping.keys()):
+                        if k.endswith(".init") and (k + ".Wide") in gset:
+                            new_map[k] = k + ".Wide"
+                        elif k in wide_map:
+                            new_map[k] = wide_map[k]
+                        cleared += 1
+                    sub.mapping = new_map
+    return cleared
 def unstack_ocr_ligatures(font):
     """
     Directly remove SingleSubst (LookupType 1) target mappings that substitute
     standard horizontal glyphs into vertically stacked ligature variants
     (e.g. مخـ in مختصر, لمـ in المنطق, ـلم in علم, بحـ, صحـ, محمـ, بمـ, سمـ),
+    plus the compressed two-tooth Baa+Baa substitution (e.g. ييـ in يَيْأَسِ),
     guaranteeing complete unstacking regardless of Context/ChainContext format,
     while preserving Lam-Alef (`لا`) and Allah (`لله`).
     """
@@ -151,6 +234,7 @@ def unstack_ocr_ligatures(font):
                     elif any(p in v for p in STACK_PATTERNS):
                         del st.mapping[k]
                         cleared += 1
+    cleared += unstack_baa_baa_compression(font)
     return cleared
 
 
@@ -331,6 +415,134 @@ def add_yeh_fina_below_mark_drop(font, y_drop=-155):
     return len(below_marks_sorted)
 
 
+
+def shorten_kaf_init_arm(font, t=0.72, trim_adv=90):
+    """
+    Shorten the overhanging upper diagonal stroke (sharta) of initial Kaf (كـ)
+    along its exact quadratic Bezier curve via De Casteljau subdivision at t,
+    preventing collisions with above-marks (shadda, fatha, damma) on preceding
+    non-connecting letters (e.g. الزّكاةَ، الرّكوعُ، بَرَكَةٌ، رُكْنٌ) while preserving
+    authentic Naskh proportions and tight kerning.
+    """
+    glyf = font["glyf"]
+    hmtx = font["hmtx"]
+    gpos = font["GPOS"].table
+    cmap = font.getBestCmap()
+
+    kaf_base = cmap.get(0x0643)
+    kaf_init = _get_contextual_form(font, "init", kaf_base)
+    if not kaf_init or kaf_init not in glyf:
+        return 0.0, 0.0
+
+    g = glyf[kaf_init]
+    target_glyph = g.components[0].glyphName if g.isComposite() else kaf_init
+    cg = glyf[target_glyph]
+    coords, endPts, flags = cg.getCoordinates(glyf)
+    pts = list(coords)
+    fls = list(flags)
+    n = len(pts)
+
+    max_x = max(p[0] for p in pts)
+    tip_indices = [i for i in range(n) if pts[i][0] > max_x - 80 and pts[i][1] > 550]
+    if not tip_indices:
+        return 0.0, 0.0
+    i_start = min(tip_indices)
+    i_end = max(tip_indices)
+
+    P0 = pts[i_start - 2]
+    P1 = pts[i_start - 1]
+    P2 = pts[i_start]
+
+    Q1 = ((1 - t) * P0[0] + t * P1[0], (1 - t) * P0[1] + t * P1[1])
+    Q2 = (
+        (1 - t) ** 2 * P0[0] + 2 * (1 - t) * t * P1[0] + t ** 2 * P2[0],
+        (1 - t) ** 2 * P0[1] + 2 * (1 - t) * t * P1[1] + t ** 2 * P2[1],
+    )
+
+    dx = Q2[0] - P2[0]
+    dy = Q2[1] - P2[1]
+
+    pts[i_start - 1] = (int(round(Q1[0])), int(round(Q1[1])))
+    for i in range(i_start, i_end + 1):
+        pts[i] = (int(round(pts[i][0] + dx)), int(round(pts[i][1] + dy)))
+
+    j = i_end + 1
+    while j < n and not (fls[j] & 1):
+        j += 1
+    if j < n:
+        R_end = pts[j]
+        off_lower = list(range(i_end + 1, j))
+        if len(off_lower) == 1:
+            k = off_lower[0]
+            R1 = pts[k]
+            S1 = (R_end[0] + t * (R1[0] - R_end[0]), R_end[1] + t * (R1[1] - R_end[1]))
+            pts[k] = (int(round(S1[0])), int(round(S1[1])))
+        elif len(off_lower) >= 2:
+            for idx_pos, k in enumerate(off_lower):
+                R1 = pts[k]
+                frac = t if idx_pos == 0 else (0.5 + 0.5 * t)
+                S1 = (R_end[0] + frac * (R1[0] - R_end[0]), R_end[1] + frac * (R1[1] - R_end[1]))
+                pts[k] = (int(round(S1[0])), int(round(S1[1])))
+
+    for i in range(n):
+        coords[i] = pts[i]
+    cg.coordinates = coords
+    cg.recalcBounds(glyf)
+
+    ref_glyphs = {target_glyph}
+    for gn in font.getGlyphOrder():
+        gg = glyf[gn]
+        if gg.isComposite() and any(c.glyphName == target_glyph for c in gg.components):
+            gg.recalcBounds(glyf)
+            ref_glyphs.add(gn)
+
+    # Re-center above-mark anchor on shortened Kaf arm
+    fatha = cmap.get(0x064E)
+    if fatha:
+        anchor_dx = int(round(dx * 0.35))
+        anchor_dy = int(round(dy * 0.35))
+        for lk in gpos.LookupList.Lookup:
+            if lk.LookupType == 4:
+                for st in lk.SubTable:
+                    if fatha in st.MarkCoverage.glyphs:
+                        for rg in ref_glyphs:
+                            if rg in st.BaseCoverage.glyphs:
+                                bi = st.BaseCoverage.glyphs.index(rg)
+                                for a in st.BaseArray.BaseRecord[bi].BaseAnchor:
+                                    if a is not None:
+                                        a.XCoordinate += anchor_dx
+                                        a.YCoordinate += anchor_dy
+
+    # Trim advanceWidth and compensate negative kern so non-connector + Kaf keeps tight spacing
+    if trim_adv > 0:
+        for rg in ref_glyphs:
+            adv, lsb = hmtx[rg]
+            hmtx[rg] = (adv - trim_adv, lsb)
+        kern_lookups = set()
+        for fr in gpos.FeatureList.FeatureRecord:
+            if fr.FeatureTag == "kern":
+                kern_lookups.update(fr.Feature.LookupListIndex)
+        for li in kern_lookups:
+            lk = gpos.LookupList.Lookup[li]
+            if lk.LookupType == 2:
+                for st in lk.SubTable:
+                    if st.Format == 2:
+                        c2 = st.ClassDef2.classDefs
+                        ref_c2 = set(c2[g] for g in ref_glyphs if g in c2)
+                        for ci2 in ref_c2:
+                            for rec1 in st.Class1Record:
+                                rec2 = rec1.Class2Record[ci2]
+                                if rec2.Value1:
+                                    xa = getattr(rec2.Value1, "XAdvance", 0)
+                                    xp = getattr(rec2.Value1, "XPlacement", 0)
+                                    if xa < 0:
+                                        delta = min(trim_adv, -xa)
+                                        rec2.Value1.XAdvance = xa + delta
+                                        if xp < 0:
+                                            rec2.Value1.XPlacement = xp + delta
+    return dx, dy
+
+
 def unify_line_metrics(font):
     """Ensure identical cross-platform line spacing (Linux/Windows/macOS) via USE_TYPO_METRICS."""
     os2 = font["OS/2"]
@@ -347,18 +559,17 @@ def unify_line_metrics(font):
 
 
 def update_name_table(font, style_name, family_name, full_name, ps_name):
+    font["head"].fontRevision = AMIRI_TIGHT_REVISION
     name_table = font["name"]
     replacements = {1: family_name, 2: style_name, 4: full_name, 6: ps_name, 16: family_name, 17: style_name}
     for rec in name_table.names:
         if rec.nameID in replacements:
             rec.string = replacements[rec.nameID].encode(rec.getEncoding())
         elif rec.nameID == 3:
-            s = rec.toUnicode().replace("Amiri-", "AmiriTight-").replace("Amiri", "Amiri Tight")
+            s = f"{AMIRI_TIGHT_VERSION};ALIF;{ps_name}"
             rec.string = s.encode(rec.getEncoding())
         elif rec.nameID == 5:
-            s = rec.toUnicode()
-            if "Tight" not in s:
-                s = s + " (Amiri Tight OCR)"
+            s = f"Version {AMIRI_TIGHT_VERSION} (Amiri Tight OCR; based on Amiri 1.003)"
             rec.string = s.encode(rec.getEncoding())
 
 
@@ -386,6 +597,7 @@ def main():
         if not args.full:
             subset_arabic_only(font)
         add_yeh_fina_below_mark_drop(font, y_drop=-155)
+        shorten_kaf_init_arm(font, t=0.72, trim_adv=90)
         unify_line_metrics(font)
         update_name_table(font, style_name, family_name, full_name, ps_name)
         new_glyphs = len(font.getGlyphOrder())
